@@ -410,6 +410,18 @@ def main():
     target_path = args.target if os.path.exists(args.target) else ""
     verify.print_verification_report(output_data, target_path)
 
+    # 6b: Visual Reconstruction
+    temp_dir = os.path.join("data", "temp")
+    vis_output = os.path.join(temp_dir, f"reconstructed_{os.path.basename(args.output).replace('.json', '.png')}")
+    print(f"\n  Reconstructing visual representation to {vis_output}...")
+
+    # We use the original rendered image (from Step 1) as background for context
+    bg_image = main_data["image_path"]
+    
+    # Import locally to avoid circulars if any (though pipeline.visualize is safe)
+    from pipeline import visualize
+    visualize.render_prediction(output_data, vis_output, bg_image_path=bg_image)
+
     print("Pipeline complete.")
 
 

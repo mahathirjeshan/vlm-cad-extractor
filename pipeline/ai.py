@@ -190,14 +190,23 @@ TASK: Find EVERY instance of the above symbols in this drawing. Also identify:
 5. All Off-Page Connectors (OPC) - typically arrows at drawing edges with labels
 6. All nozzle connections on equipment
 
-For each detected entity, return:
+For each detected entity, return a JSON object.
+Enforce STRICT JSON syntax. Ensure every object is separated by a comma.
+Do not convert brackets to parentheses. Do not add comments.
+
+Return fields:
 - "name": symbol name matching the legend (e.g. "Globe Valve", "Gate Valve", "Cap")
 - "category": one of "valve", "fitting", "equipment", "instrument", "OPC", "nozzle", "reducer", "other"
 - "bbox": [ymin, xmin, ymax, xmax] normalised 0-1000
 - "confidence": 0.0 to 1.0
 - "direction": orientation - one of "Left", "Right", "Top", "Bottom", "Horizontal", "Vertical" or null
 
-Return ONLY a valid JSON array. No markdown, no trailing commas.
+Return ONLY a single valid JSON array containing these objects.
+Example:
+[
+  {{"name": "Valve", "category": "valve", "bbox": [100, 200, 150, 250], "confidence": 0.95, "direction": "Horizontal"}},
+  {{"name": "Pump", "category": "equipment", "bbox": [500, 600, 600, 700], "confidence": 0.99, "direction": null}}
+]
 """
         print("  Calling VLM for main drawing symbol detection...")
         data = self._call_vlm_json(prompt, image_path, max_tokens=4096, fallback=[])
