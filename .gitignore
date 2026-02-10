@@ -1,0 +1,13 @@
+.venv
+.env
+__pycache__
+.agents
+.agent
+
+# Project-specific
+data/**
+!data/
+!data/**/
+!data/**/.gitkeep
+*.log
+*.tmp

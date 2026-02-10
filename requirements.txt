@@ -1,0 +1,5 @@
+ezdxf>=1.1.0
+matplotlib>=3.7.0
+openai>=1.0.0
+ezdxf[draw]
+python-dotenv
