@@ -45,12 +45,40 @@ def render_prediction(
         output_path: Where to save the reconstructed image.
         bg_image_path: Optional path to the original image to use as background.
     """
-    # Create figure
-    fig, ax = plt.subplots(figsize=(20, 15))
+    # Get aspect ratio from data or use default
+    # If pipes exist, use their extent to determine aspect ratio
+    pipes = data.get("pipe", [])
     
-    # Setup canvas (assume 0-1 normalized coordinates)
+    # Determine the drawing bounds from pipes
+    if pipes and len(pipes) > 0:
+        # Find min/max normalized coordinates across all pipes
+        all_x = []
+        all_y = []
+        for pipe in pipes:
+            for node in pipe.get("nodes", []):
+                x = _parse_coord(node.get("x"))
+                y = _parse_coord(node.get("y"))
+                if x is not None and y is not None:
+                    all_x.extend([x])
+                    all_y.extend([y])
+        
+        if all_x and all_y:
+            # Calculate aspect ratio from data extent
+            x_range = max(all_x) - min(all_x) if all_x else 1.0
+            y_range = max(all_y) - min(all_y) if all_y else 1.0
+            aspect_ratio = x_range / y_range if y_range > 0 else 1.0
+        else:
+            aspect_ratio = 1.0
+    else:
+        aspect_ratio = 1.0
+    
+    # Create figure with appropriate aspect ratio
+    fig, ax = plt.subplots(figsize=(12, 12 / aspect_ratio))
+    
+    # Setup canvas - use 0-1 normalized coordinates but match aspect ratio
     ax.set_xlim(0, 1)
     ax.set_ylim(0, 1)
+    ax.set_aspect('equal')
     # Invert Y to match image coordinates (0,0 at top-left) usually, 
     # but our pipeline normalization (0,0) might be bottom-left depending on DXF.
     # checking io.py: normalize_coord uses (val - min) / range. 

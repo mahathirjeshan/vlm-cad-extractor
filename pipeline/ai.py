@@ -34,7 +34,11 @@ class VLMClient:
             return base64.b64encode(f.read()).decode("utf-8")
 
     def _clean_json(self, content: str) -> str:
-        content = re.sub(r"<think>.*?</think>", "", content, flags=re.DOTALL)
+        """
+        Extract and fix JSON from VLM response.
+        Handles common VLM JSON output issues like missing commas and double braces.
+        """
+        # Remove markdown code fences
         content = re.sub(r"```json\s*", "", content)
         content = re.sub(r"```\s*", "", content)
 
@@ -54,6 +58,57 @@ class VLMClient:
 
         if start != -1 and end != -1:
             content = content[start : end + 1]
+
+        # Fix common VLM JSON issues
+        # 1. Remove double braces {{ }} (Python format string syntax, not JSON)
+        content = content.replace("{{", "{")
+        content = content.replace("}}", "}")
+
+        # 2. Fix missing commas between objects in arrays
+        content = re.sub(r"\}\s+\{", "}, {", content)
+
+        # 3. Fix trailing commas before closing bracket (e.g., "},]" -> "}]")
+        content = re.sub(r",\s*\]", "]", content)
+
+        # 4. Fix malformed numeric keys like "0": instead of "geometric_description":
+        # This happens in legend JSON when VLM outputs partial field names
+        # Only match when it looks like a description (contains geometric terms)
+        content = re.sub(
+            r'"(\d+)":\s*"(Two|A\s|Three|Four|Diamond|Circle|Triangle|Rectangle|Line|Small|Large|Vertical|Horizontal)',
+            r'"geometric_description": "\2',
+            content
+        )
+
+        # 5. Fix malformed "label": "geometric_description": pattern (legend specific)
+        # VLM merges these fields when it confuses label with geometric_description
+        content = re.sub(
+            r'"label":\s*"geometric_description":',
+            '"geometric_description":',
+            content
+        )
+
+        # 6. Fix nested bbox objects: "bbox": {"bbox": [...], ...} -> "bbox": [...], ...
+        content = re.sub(
+            r'"bbox":\s*\{\s*"bbox":\s*(\[[^\]]+\])\s*,\s*"label":\s*"([^"]*)"\s*\}',
+            r'"bbox": \1, "label": "\2"',
+            content
+        )
+
+        # 7. Fix malformed "label": "confidence": pattern (main drawing specific)
+        # Only when followed by a numeric confidence value
+        content = re.sub(
+            r'"label":\s*"confidence":\s*(0\.\d+|1\.0|1)',
+            r'"confidence": \1',
+            content
+        )
+
+        # 8. Fix incomplete bbox arrays with only 2 values (main drawing specific)
+        # Only when followed by label or confidence fields (main drawing markers)
+        content = re.sub(
+            r'"bbox":\s*\[\s*(\d+)\s*,\s*(\d+)\s*\]\s*,\s*"(label|confidence)"',
+            r'"bbox": [\1, \2, \1, \2], "\3"',
+            content
+        )
 
         return content.strip()
 
@@ -114,7 +169,13 @@ class VLMClient:
         for attempt in range(1 + MAX_RETRIES):
             try:
                 raw = self._call_vlm(prompt, image_path, max_tokens)
+
                 cleaned = self._clean_json(raw)
+                # dumps a preview of the cleaned JSON in a json file for debugging
+                debug_path = os.path.join(CACHE_DIR, f"debug_{cache_key}.json")
+                with open(debug_path, "w", encoding="utf-8") as f:
+                    f.write(cleaned)
+
                 result = json.loads(cleaned)
                 self._save_cache(cache_key, result)
                 return result
@@ -155,6 +216,8 @@ For each symbol return a JSON object with these fields:
 
 Return ONLY a valid JSON array. No markdown fences, no comments, no trailing commas.
 Example: [{"name":"Globe Valve","sym_path":"Piping\\\\Valves\\\\2 Way Common\\\\Globe Valve.sym","category":"valve","bbox":[100,200,150,280],"geometric_description":"two triangles with circle overlay"}]
+
+IMPORTANT: Do not return markdown code fences or comments. Only return the JSON array AND ensure it is valid JSON with commas between objects.
 """
         print("  Calling VLM for legend analysis...")
         data = self._call_vlm_json(prompt, image_path, max_tokens=4096, fallback=[])
@@ -207,6 +270,8 @@ Example:
   {{"name": "Valve", "category": "valve", "bbox": [100, 200, 150, 250], "confidence": 0.95, "direction": "Horizontal"}},
   {{"name": "Pump", "category": "equipment", "bbox": [500, 600, 600, 700], "confidence": 0.99, "direction": null}}
 ]
+
+IMPORTANT: Do not return markdown code fences or comments. Only return the JSON array AND ensure it is valid JSON with commas between objects.
 """
         print("  Calling VLM for main drawing symbol detection...")
         data = self._call_vlm_json(prompt, image_path, max_tokens=4096, fallback=[])
@@ -250,6 +315,8 @@ Analyze this P&ID (Piping and Instrumentation Diagram) drawing. Focus on:
 
 Return a JSON object with keys: "pipes", "pipe_tags", "opcs", "equipment".
 No markdown fences, no trailing commas. Valid JSON only.
+
+IMPORTANT: Do not return markdown code fences or comments. Only return the JSON array AND ensure it is valid JSON with commas between objects.
 """
         print("  Calling VLM for pipe/text/OPC detection...")
         default = {"pipes": [], "pipe_tags": [], "opcs": [], "equipment": []}

@@ -5,7 +5,7 @@ import os
 import re
 from typing import Dict, Any, List, Tuple
 
-from pipeline import io, render, ai, legend, topology, matching, output, verify
+from pipeline import io, render, ai, legend, topology, matching, output, verify, layers
 
 
 # ---------------------------------------------------------------------------
@@ -134,6 +134,11 @@ def main():
     symbol_detections = vlm_client.detect_symbols(
         main_data["image_path"], legend_features)
     print(f"  Symbol detections: {len(symbol_detections)}")
+    # i need to print details of symbol detections to debug
+    for det in symbol_detections:
+        print(f"    - {det.get('category', 'unknown')} at {det.get('bbox', [])} "
+              f"confidence={det.get('confidence', 0):.2f} "
+              f"direction={det.get('direction', '')}")
 
     # 3b: Detect pipes, text labels, OPCs, equipment
     pipe_text_data = vlm_client.detect_pipes_and_text(main_data["image_path"])
@@ -150,6 +155,25 @@ def main():
     entities = matching.extract_entities_from_detections(
         symbol_detections, main_prims, main_extents)
     print(f"  Matched {len(entities)} entities to CAD primitives.")
+
+    # 4b: Extract entities from semantic layers (fallback when VLM fails)
+    layer_entities = layers.extract_all_from_layers(main_prims, main_extents)
+    
+    # Merge layer entities with VLM-detected entities (avoiding duplicates)
+    existing_centers = {(e["cad_center"][0], e["cad_center"][1]) for e in entities}
+    for le in layer_entities:
+        le_center = le["cad_center"]
+        # Check if this layer entity is close to an existing entity
+        is_duplicate = False
+        for ec in existing_centers:
+            dist = ((le_center[0] - ec[0])**2 + (le_center[1] - ec[1])**2)**0.5
+            if dist < 20.0:  # Within 20 units is considered duplicate
+                is_duplicate = True
+                break
+        if not is_duplicate:
+            entities.append(le)
+    
+    print(f"  After layer extraction: {len(entities)} total entities.")
 
     # 4b: Trace pipe runs from actual DXF geometry
     raw_pipe_runs = topology.trace_pipe_runs(main_prims, tolerance=0.5)
