@@ -5,7 +5,7 @@ import os
 import re
 from typing import Dict, Any, List, Tuple
 
-from pipeline import io, render, ai, legend, topology, matching, output, verify
+from pipeline import io, render, ai, legend, topology, matching, output, verify, layers
 
 
 # ---------------------------------------------------------------------------
@@ -99,6 +99,10 @@ def main():
                         help="Path to output JSON")
     parser.add_argument("--target", default="data/output/001_target.json",
                         help="Path to target JSON for comparison")
+    parser.add_argument("--debug-vlm", action="store_true",
+                        help="Enable VLM findings visualization after Step 3")
+    parser.add_argument("--full", action="store_true",
+                        help="Run full pipeline including topology and output generation")
     args = parser.parse_args()
 
     # ===== STEP 1: Data Preprocessing =====
@@ -134,6 +138,11 @@ def main():
     symbol_detections = vlm_client.detect_symbols(
         main_data["image_path"], legend_features)
     print(f"  Symbol detections: {len(symbol_detections)}")
+    # i need to print details of symbol detections to debug
+    for det in symbol_detections:
+        print(f"    - {det.get('category', 'unknown')} at {det.get('bbox', [])} "
+              f"confidence={det.get('confidence', 0):.2f} "
+              f"direction={det.get('direction', '')}")
 
     # 3b: Detect pipes, text labels, OPCs, equipment
     pipe_text_data = vlm_client.detect_pipes_and_text(main_data["image_path"])
@@ -141,15 +150,60 @@ def main():
           f"{len(pipe_text_data.get('pipe_tags', []))} tags, "
           f"{len(pipe_text_data.get('opcs', []))} OPCs")
 
-    # ===== STEP 4: Precise Coordinate Extraction =====
-    print("\n" + "=" * 60)
-    print("STEP 4: Precise Coordinate & Structured Information Extraction")
-    print("=" * 60)
-
     # 4a: Map VLM detections to precise CAD coordinates
     entities = matching.extract_entities_from_detections(
         symbol_detections, main_prims, main_extents)
     print(f"  Matched {len(entities)} entities to CAD primitives.")
+
+    # 4b: Extract entities from semantic layers (fallback when VLM fails)
+    layer_entities = layers.extract_all_from_layers(main_prims, main_extents)
+    
+    # Merge layer entities with VLM-detected entities (avoiding duplicates)
+    existing_centers = {(e["cad_center"][0], e["cad_center"][1]) for e in entities}
+    for le in layer_entities:
+        le_center = le["cad_center"]
+        # Check if this layer entity is close to an existing entity
+        is_duplicate = False
+        for ec in existing_centers:
+            dist = ((le_center[0] - ec[0])**2 + (le_center[1] - ec[1])**2)**0.5
+            if dist < 20.0:  # Within 20 units is considered duplicate
+                is_duplicate = True
+                break
+        if not is_duplicate:
+            entities.append(le)
+    
+    print(f"  After layer extraction: {len(entities)} total entities.")
+
+    # Step 3d: Generate VLM findings visualization
+    print("\n  Generating VLM findings visualization...")
+    vlm_data = {
+        'symbol_detections': symbol_detections,
+        'pipe_detections': pipe_text_data,
+        'equipment_detections': []
+    }
+    output_dir = os.path.join("data", "output")
+    os.makedirs(output_dir, exist_ok=True)
+    vlm_vis_path = os.path.join(output_dir, "vlm_findings.png")
+    from pipeline import visualize
+    visualize.render_vlm_findings(
+        vlm_data,
+        vlm_vis_path,
+        bg_image_path=main_data["image_path"]
+    )
+    print(f"  VLM findings visualization saved to: {vlm_vis_path}")
+
+    # If --full flag is not set, stop here after Step 3
+    if not args.full:
+        print("\n" + "=" * 60)
+        print("Step 3 complete. VLM findings visualization saved to data/output/vlm_findings.png.")
+        print("Use --full to run complete pipeline.")
+        print("=" * 60)
+        return
+
+    # ===== STEP 4: Precise Coordinate Extraction =====
+    print("\n" + "=" * 60)
+    print("STEP 4: Precise Coordinate & Structured Information Extraction")
+    print("=" * 60)
 
     # 4b: Trace pipe runs from actual DXF geometry
     raw_pipe_runs = topology.trace_pipe_runs(main_prims, tolerance=0.5)
@@ -200,6 +254,11 @@ def main():
 
     pipe_components_list = valves + fittings
 
+    # Track component-to-pipe connections for connectedPipes field
+    component_connected_pipes: Dict[int, List[int]] = {i: [] for i in range(len(pipe_components_list))}
+    opc_connected_pipes: Dict[int, List[int]] = {i: [] for i in range(len(opc_entities))}
+    nozzle_connected_pipes: Dict[int, List[int]] = {i: [] for i in range(len(nozzle_entities))}
+
     # Build pipe entries
     pipe_entries: List[Dict[str, Any]] = []
     for i, run in enumerate(pipe_runs):
@@ -221,16 +280,25 @@ def main():
                         if ent.get("direction"):
                             ann["direction"] = ent["direction"]
                         ann["symbols"] = ent["sym_path"]
+                        # Track this pipe connection
+                        if i not in component_connected_pipes[comp_idx]:
+                            component_connected_pipes[comp_idx].append(i)
                 elif cat == "OPC":
                     opc_idx = opc_entities.index(ent) if ent in opc_entities else -1
                     if opc_idx >= 0:
                         ann["OPC"] = opc_idx
                         if ent.get("direction"):
                             ann["direction"] = ent["direction"]
+                        # Track this pipe connection
+                        if i not in opc_connected_pipes[opc_idx]:
+                            opc_connected_pipes[opc_idx].append(i)
                 elif cat == "nozzle":
                     noz_idx = nozzle_entities.index(ent) if ent in nozzle_entities else -1
                     if noz_idx >= 0:
                         ann["nozzle"] = noz_idx
+                        # Track this pipe connection
+                        if i not in nozzle_connected_pipes[noz_idx]:
+                            nozzle_connected_pipes[noz_idx].append(i)
                 elif cat == "equipment":
                     eq_idx = equip_entities.index(ent) if ent in equip_entities else -1
                     if eq_idx >= 0:
@@ -252,24 +320,40 @@ def main():
 
     print(f"  Built {len(pipe_entries)} pipe entries.")
 
-    # Build pipe component entries
+    # Build pipe component entries with connected pipes
     pc_entries: List[Dict[str, Any]] = []
     for i, ent in enumerate(pipe_components_list):
         priority = 2 if ent["category"] == "valve" else 1
-        entry = output.build_pipe_component_entry(i, ent, main_extents, priority=priority)
+        connected_pipes = component_connected_pipes.get(i, [])
+        entry = output.build_pipe_component_entry(i, ent, main_extents,
+                                                   connected_pipes=connected_pipes,
+                                                   priority=priority)
         pc_entries.append(entry)
     print(f"  Built {len(pc_entries)} pipe component entries.")
 
-    # Build equipment entries
+    # Build equipment entries with their nozzles
     equip_entries: List[Dict[str, Any]] = []
     vlm_equipment = pipe_text_data.get("equipment", [])
+
+    # First pass: create equipment entries and track their indices
+    equipment_nozzle_map: Dict[int, List[int]] = {}
     for i, ent in enumerate(equip_entities):
         tag = ""
         for ve in vlm_equipment:
             if ve.get("tag"):
                 tag = ve["tag"]
                 break
-        entry = output.build_equipment_entry(i, ent, main_extents, tag=tag)
+        # Find nozzles associated with this equipment (by proximity)
+        equip_nozzles = []
+        for ni, nent in enumerate(nozzle_entities):
+            # Check if nozzle is close to this equipment
+            ex, ey = ent["normalized_center"]
+            nx, ny = nent["normalized_center"]
+            dist = ((ex - nx) ** 2 + (ey - ny) ** 2) ** 0.5
+            if dist < 0.15:  # Within 15% of drawing size
+                equip_nozzles.append(ni)
+        equipment_nozzle_map[i] = equip_nozzles
+        entry = output.build_equipment_entry(i, ent, main_extents, tag=tag, nozzles=equip_nozzles)
         equip_entries.append(entry)
     print(f"  Built {len(equip_entries)} equipment entries.")
 
@@ -277,9 +361,16 @@ def main():
     nozzle_entries: List[Dict[str, Any]] = []
     for i, ent in enumerate(nozzle_entities):
         nx, ny = ent["normalized_center"]
-        equip_id = 0
+        # Find which equipment this nozzle belongs to
+        equip_id = -1
+        for eq_idx, eq_nozzles in equipment_nozzle_map.items():
+            if i in eq_nozzles:
+                equip_id = eq_idx
+                break
+        if equip_id == -1:
+            equip_id = 0  # Default to first equipment if not found
         entry = output.build_nozzle_entry(i, nx, ny, ent.get("handles", []),
-                                           equip_id)
+                                           equip_id=equip_id)
         nozzle_entries.append(entry)
 
     # Also extract nozzles from VLM equipment detection data
@@ -288,6 +379,17 @@ def main():
         eq_bbox = ve.get("bbox", [])
         if not nozzle_labels or not eq_bbox or len(eq_bbox) < 4:
             continue
+        # Find which equipment entry this corresponds to
+        equip_id = 0  # Default
+        for ei, ee in enumerate(equip_entries):
+            # Check bbox overlap
+            ymin_n, xmin_n, ymax_n, xmax_n = eq_bbox
+            ex, ey = ee.get("x", 0), ee.get("y", 0)
+            nx_raw = ((xmin_n + xmax_n) / 2) / 1000.0
+            ny_raw = 1.0 - ((ymin_n + ymax_n) / 2) / 1000.0
+            if abs(ex - nx_raw) < 0.1 and abs(ey - ny_raw) < 0.1:
+                equip_id = ei
+                break
         for nlabel in nozzle_labels:
             noz_id = len(nozzle_entries)
             # Place nozzle at equipment bbox center as approximation
@@ -295,7 +397,7 @@ def main():
             nx_raw = ((xmin_n + xmax_n) / 2) / 1000.0
             ny_raw = 1.0 - ((ymin_n + ymax_n) / 2) / 1000.0
             entry = output.build_nozzle_entry(
-                noz_id, nx_raw, ny_raw, [], equip_id=0,
+                noz_id, nx_raw, ny_raw, [], equip_id=equip_id,
                 tag=str(nlabel) if nlabel else "",
             )
             nozzle_entries.append(entry)
