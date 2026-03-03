@@ -27,6 +27,33 @@ def _make_base_entry(
     }
 
 
+def parse_pipe_tag_attributes(attributes: Optional[Dict[str, str]]) -> Dict[str, str]:
+    """Extract pipe tag components from attributes."""
+    if not attributes:
+        return {}
+    return {
+        "OperFluidCode": attributes.get("OperFluidCode", ""),
+        "TagSequenceNo": attributes.get("TagSequenceNo", ""),
+        "NominalDiameter": attributes.get("NominalDiameter", ""),
+        "PipingMaterialsClass": attributes.get("PipingMaterialsClass", ""),
+        "InsulPurpose": attributes.get("InsulPurpose", ""),
+    }
+
+
+def build_item_tag(attributes: Dict[str, str]) -> str:
+    """Build ItemTag from pipe attributes."""
+    parts = [
+        attributes.get("OperFluidCode", ""),
+        attributes.get("TagSequenceNo", ""),
+        attributes.get("NominalDiameter", ""),
+        attributes.get("PipingMaterialsClass", ""),
+    ]
+    insul = attributes.get("InsulPurpose", "")
+    if insul:
+        parts.append(insul)
+    return "-".join(parts)
+
+
 def build_pipe_entry(
     pipe_id: int,
     sym: str,
@@ -39,24 +66,17 @@ def build_pipe_entry(
     """Build a single pipe entry in the target schema."""
     entry: Dict[str, Any] = {}
 
-    if attributes:
-        for key in ("OperFluidCode", "TagSequenceNo", "NominalDiameter",
-                     "PipingMaterialsClass", "InsulPurpose"):
-            if key in attributes:
-                entry[key] = attributes[key]
-        item_tag_parts = [
-            attributes.get("OperFluidCode", ""),
-            attributes.get("TagSequenceNo", ""),
-            attributes.get("NominalDiameter", ""),
-            attributes.get("PipingMaterialsClass", ""),
-        ]
-        insul = attributes.get("InsulPurpose", "")
-        if insul:
-            item_tag_parts.append(insul)
-        entry["ItemTag"] = "-".join(item_tag_parts)
+    # Add pipe tag attributes
+    attrs = parse_pipe_tag_attributes(attributes)
+    for key, value in attrs.items():
+        if value:
+            entry[key] = value
 
+    # Build ItemTag
+    entry["ItemTag"] = build_item_tag(attrs)
     entry["priority"] = 1
 
+    # Build nodes
     nodes = []
     annotations = node_annotations or {}
     for i, (wx, wy) in enumerate(waypoints):
@@ -79,16 +99,10 @@ def build_pipe_entry(
     entry["y"] = "NaN"
     entry["CADIDList"] = [h.upper() for h in handles]
 
+    # Add Attributes section
     if attributes:
         entry["Attributes"] = dict(attributes)
-        check_parts = [
-            attributes.get("OperFluidCode", ""),
-            attributes.get("TagSequenceNo", ""),
-            attributes.get("NominalDiameter", ""),
-            attributes.get("PipingMaterialsClass", ""),
-            attributes.get("InsulPurpose", ""),
-        ]
-        entry["CheckItemTag"] = "-".join(check_parts)
+        entry["CheckItemTag"] = build_item_tag(attributes)
 
     return entry
 
@@ -97,17 +111,29 @@ def build_pipe_component_entry(
     comp_id: int,
     entity: Dict[str, Any],
     extents: io.Extents,
-    parent_comp_id: Optional[int] = None,
+    connected_pipes: List[int] = None,
     priority: int = 1,
 ) -> Dict[str, Any]:
-    """Build a pipeComponent entry."""
+    """Build a pipeComponent entry (valves, fittings)."""
     nx, ny = entity["normalized_center"]
     entry = _make_base_entry(
         comp_id, entity["sym_path"], entity.get("rotation", 0.0),
         nx, ny, entity.get("handles", []), priority,
     )
-    if parent_comp_id is not None:
-        entry["pipeComponent"] = parent_comp_id
+    
+    # Add name and category
+    entry["name"] = entity.get("name", "")
+    entry["category"] = entity.get("category", "")
+    
+    # Add direction if available
+    direction = entity.get("direction")
+    if direction:
+        entry["direction"] = direction
+    
+    # Add connected pipes
+    if connected_pipes is not None:
+        entry["connectedPipes"] = connected_pipes
+    
     return entry
 
 
@@ -116,6 +142,7 @@ def build_equipment_entry(
     entity: Dict[str, Any],
     extents: io.Extents,
     tag: str = "",
+    nozzles: List[int] = None,
 ) -> Dict[str, Any]:
     """Build an equipment entry."""
     nx, ny = entity["normalized_center"]
@@ -123,8 +150,18 @@ def build_equipment_entry(
         equip_id, entity["sym_path"], entity.get("rotation", 0.0),
         nx, ny, entity.get("handles", []),
     )
+    
+    # Add name
+    entry["name"] = entity.get("name", "")
+    
+    # Add ItemTag
     if tag:
         entry["ItemTag"] = tag
+    
+    # Add nozzles array
+    if nozzles is not None:
+        entry["nozzles"] = nozzles
+    
     return entry
 
 
@@ -147,10 +184,14 @@ def build_nozzle_entry(
         "x": round(x_norm, 5),
         "y": round(y_norm, 5),
         "CADIDList": [h.upper() for h in handles],
-        "equipment": equip_id,
     }
+    
     if tag:
         entry["ItemTag"] = tag
+    
+    # Reference to parent equipment
+    entry["equipment"] = equip_id
+    
     return entry
 
 
@@ -193,8 +234,13 @@ def build_instrument_entry(
         inst_id, entity["sym_path"], entity.get("rotation", 0.0),
         nx, ny, entity.get("handles", []),
     )
+    
+    # Add name
+    entry["name"] = entity.get("name", "")
+    
     if tag:
         entry["ItemTag"] = tag
+    
     return entry
 
 
@@ -205,10 +251,15 @@ def build_signal_entry(
 ) -> Dict[str, Any]:
     """Build a signal entry."""
     nx, ny = entity["normalized_center"]
-    return _make_base_entry(
+    entry = _make_base_entry(
         signal_id, entity["sym_path"], entity.get("rotation", 0.0),
         nx, ny, entity.get("handles", []),
     )
+    
+    # Add name if available
+    entry["name"] = entity.get("name", "")
+    
+    return entry
 
 
 def build_text_entry(
@@ -246,14 +297,14 @@ def assemble_output(
     """Assemble all entities into the final output JSON structure."""
     output: Dict[str, Any] = {
         "pipe": pipes,
-        "pipeComponent": pipe_components,
-        "signal": signals,
         "equipment": equipment,
-        "label": labels,
-        "nozzle": nozzles,
-        "instrument": instruments,
+        "pipeComponent": pipe_components,
         "OPC": opcs,
+        "instrument": instruments,
+        "nozzle": nozzles,
+        "signal": signals,
         "itemnote": itemnotes,
+        "label": labels,
         "UnUsedText": unused_texts,
     }
 

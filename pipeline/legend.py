@@ -48,10 +48,10 @@ def _vlm_bbox_to_cad(
     VLM image y=0 is top, CAD y increases upward — so we invert Y.
     """
     ymin_n, xmin_n, ymax_n, xmax_n = bbox
-    nx_min = xmin_n / 1000.0
-    nx_max = xmax_n / 1000.0
-    ny_min = 1.0 - ymax_n / 1000.0
-    ny_max = 1.0 - ymin_n / 1000.0
+    nx_min = float(xmin_n) / 1000.0
+    nx_max = float(xmax_n) / 1000.0
+    ny_min = 1.0 - float(ymax_n) / 1000.0
+    ny_max = 1.0 - float(ymin_n) / 1000.0
     cad_xmin, cad_ymin = io.denormalize_coord(nx_min, ny_min, extents)
     cad_xmax, cad_ymax = io.denormalize_coord(nx_max, ny_max, extents)
     x0 = min(cad_xmin, cad_xmax)
